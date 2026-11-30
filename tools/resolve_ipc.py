@@ -8,7 +8,9 @@ funcHash / fencepost values are wire constants the wrapper writes into the
 outgoing IPC buffer (4-byte appends). They are NOT build-stable, and stable
 and beta roll them independently: the 1792192922 beta re-rolled five of six
 methods while stable kept the old pair. Select the channel's set with
---channel. Re-derive on failure: disassemble the slot's wrapper, find each
+--channel; a verified exact-DLL profile takes precedence when available.
+Method indexes can change too, so channel alone is not a build identity.
+Re-derive on failure: disassemble the slot's wrapper, find each
 `mov dword ptr [..], imm32` followed by the 4-byte append helper call; first
 immediate = funcHash, second = fencepost. Only the two RVAs resolve per
 build. Resolution chain per interface, all asserted unique (FAIL loudly):
@@ -25,6 +27,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import struct
 import sys
 import tomllib
@@ -41,8 +44,8 @@ spec.loader.exec_module(rp)
 HASH_WINDOW = 0x400
 
 # iface -> interface_id, RTTI TypeDescriptor name, and methods:
-# (method, method_index, argc). Method order and indexes are wire-stable;
-# only the funcHash/fencepost pair differs per channel.
+# (method, method_index, argc). These are the legacy channel defaults, not
+# universal indexes. A verified exact-build profile can override them.
 IPC_IFACES = {
     "IClientUser": {
         "id": 1,
@@ -94,12 +97,37 @@ IPC_CONSTANTS = {
 }
 
 
-def channel_spec(iface, spec, channel):
-    """Attach the channel's wire constants to one interface spec."""
+# SHA-scoped correction for Stable 1794536281. Do not apply these indexes or
+# constants to another build merely because its channel matches. Full profile
+# is needed: this Stable build no longer has the legacy Stable constants above.
+# RVAs still resolve from RTTI/vtable/pdata, not from these profiles.
+# Evidence: docs/ipc-669fa08e.md.
+IPC_BUILD_METHODS = {
+    "669fa08e259277fbf5a1dfe15ce88afe734e89151194304b44d92f418dcc985b": {
+        "IClientUser": {
+            "GetSteamID": (10, "D6FC3200", "D7058CA5", 0),
+            "GetAppOwnershipTicketExtendedData": (105, "5578709F", "55D3418F", 2),
+            "RequestEncryptedAppTicket": (121, "25D6BB1C", "2646F563", 2),
+            "GetEncryptedAppTicket": (122, "E0468CB5", "E0B84102", 1),
+        },
+        "IClientUtils": {
+            "GetAppID": (19, "09607EC2", "0AFEF352", 0),
+            "GetAPICallResult": (24, "2D3D3979", "2EDFDD1A", 3),
+        },
+    },
+}
+
+
+def channel_spec(iface, spec, channel, dll_sha=None):
+    """Use an exact-build profile if known, otherwise retain channel defaults."""
     consts = IPC_CONSTANTS[channel][iface]
+    overrides = IPC_BUILD_METHODS.get(dll_sha, {}).get(iface, {})
     methods = []
     for name, idx, argc in spec["methods"]:
-        func_hash, fence = consts[name]
+        if name in overrides:
+            idx, func_hash, fence, argc = overrides[name]
+        else:
+            func_hash, fence = consts[name]
         methods.append((name, idx, func_hash, fence, argc))
     return {**spec, "methods": methods}
 
@@ -241,6 +269,7 @@ def render_toml(resolved) -> str:
 def cmd_resolve(args):
     dll = Path(args.dll)
     img = rp.mp.Image(dll)
+    dll_sha = hashlib.sha256(img.buf).hexdigest()
     spans = data_spans(img)
     if not spans:
         print("FAIL: no data sections")
@@ -250,7 +279,7 @@ def cmd_resolve(args):
     pdata = set(entries)
     resolved, failed = [], []
     for iface, base_spec in IPC_IFACES.items():
-        spec = channel_spec(iface, base_spec, args.channel)
+        spec = channel_spec(iface, base_spec, args.channel, dll_sha)
         vt, methods, err = resolve_iface(spec, img, spans, base, pdata)
         if err is not None:
             failed.append((iface, err))
@@ -273,9 +302,8 @@ def cmd_resolve(args):
                     f'MISMATCH truth={tm.get("wrapper_rva")}'
                 print(f"{mark} {iface}.{name}.wrapper_rva")
     if args.out_dir and not failed:
-        from hashlib import sha256
         text = render_toml(resolved)
-        out = Path(args.out_dir) / "steamclient" / f"{sha256(dll.read_bytes()).hexdigest()}.toml"
+        out = Path(args.out_dir) / "steamclient" / f"{dll_sha}.toml"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, newline="\n")
         print(f"wrote {out}")

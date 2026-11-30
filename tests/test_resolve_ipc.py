@@ -1,5 +1,6 @@
 import importlib.util
 import struct
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -168,6 +169,40 @@ class TestChannelConstants(unittest.TestCase):
             self.assertEqual(spec["methods"][0],
                              ("GetAppID", 19, func_hash, fence, 0))
         self.assertNotEqual(stable["methods"][0], beta["methods"][0])
+
+
+class TestExactBuildProfile(unittest.TestCase):
+    SHA = "669fa08e259277fbf5a1dfe15ce88afe734e89151194304b44d92f418dcc985b"
+
+    def test_unknown_build_preserves_channel_defaults(self):
+        for channel in ri.IPC_CONSTANTS:
+            for iface, spec in ri.IPC_IFACES.items():
+                self.assertEqual(
+                    ri.channel_spec(iface, spec, channel, "0" * 64),
+                    ri.channel_spec(iface, spec, channel))
+
+    def test_profile_prevents_ticket_method_shift(self):
+        for channel in ri.IPC_CONSTANTS:
+            spec = ri.channel_spec("IClientUser", ri.IPC_IFACES["IClientUser"],
+                                   channel, self.SHA)
+            methods = {row[0]: row[1:] for row in spec["methods"]}
+            self.assertEqual(methods["RequestEncryptedAppTicket"],
+                             (121, "25D6BB1C", "2646F563", 2))
+            self.assertEqual(methods["GetEncryptedAppTicket"],
+                             (122, "E0468CB5", "E0B84102", 1))
+
+    def test_profile_renders_checked_in_descriptor(self):
+        path = Path(__file__).parent / ".." / "ipc" / "steamclient" / (self.SHA + ".toml")
+        expected = tomllib.loads(path.read_text(encoding="utf-8"))
+        for channel in ri.IPC_CONSTANTS:
+            resolved = []
+            for iface, base_spec in ri.IPC_IFACES.items():
+                spec = ri.channel_spec(iface, base_spec, channel, self.SHA)
+                rows = expected[iface]
+                methods = {row[0]: int(rows[row[0]]["wrapper_rva"], 16)
+                           for row in spec["methods"]}
+                resolved.append((iface, spec, int(rows["vtable_rva"], 16), methods))
+            self.assertEqual(tomllib.loads(ri.render_toml(resolved)), expected)
 
 
 if __name__ == "__main__":
